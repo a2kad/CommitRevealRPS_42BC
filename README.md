@@ -1,3 +1,3 @@
 # CommitRevealRPS_42BC
 
-Contract address: 0x29EdCdEd3a5f889C571d68f4d8C90A878D08DEF2
+Contract address: 0x6357D2963bceF0361311844e39106587c219a4EA

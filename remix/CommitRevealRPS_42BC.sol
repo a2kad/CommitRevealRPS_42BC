@@ -32,7 +32,7 @@ contract CommitRevealRPS_42BC{
         emit Committed(msg.sender);
     }
 
-    function reval(uint8 _move, string calldata _secret) external {
+    function reveal(uint8 _move, string calldata _secret) external {
         require(msg.sender == playerA || msg.sender == playerB, "Not a player");
         require(_move == 1 || _move == 2 || _move == 3, "Invalid move");
 
