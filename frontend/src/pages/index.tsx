@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import {
   useAccount,
   useChainId,
   useReadContracts,
   useWaitForTransactionReceipt,
+  useWatchContractEvent,
   useWriteContract,
 } from 'wagmi';
 import { baseSepolia } from 'wagmi/chains';
@@ -25,41 +26,29 @@ import {
   CardTitle,
 } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { AlertTriangle, Loader2, ShieldAlert, Swords, Users } from 'lucide-react';
+import {
+  AlertTriangle,
+  Loader2,
+  PartyPopper,
+  ShieldAlert,
+  Skull,
+  Swords,
+  Users,
+} from 'lucide-react';
 
 // ---------------------------------------------------------------------------
 // CONSTANTS
 // ---------------------------------------------------------------------------
 
-/**
- * TODO: replace with the actual deployed contract address on Base Sepolia.
- */
 const CONTRACT_ADDRESS = '0x6357D2963bceF0361311844e39106587c219a4EA' as const;
 
-/**
- * TODO: replace with the wallet address allowed to see the admin panel.
- */
+
 const ADMIN_ADDRESS = '0x15192bA08f3D6240E3DeF8524c547f13B2f40a2b' as const;
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const;
 const ZERO_BYTES32 =
   '0x0000000000000000000000000000000000000000000000000000000000000' as const;
 
-/**
- * ABI transcribed from CommitRevealRPS_42BC.sol (remix/CommitRevealRPS_42BC.sol).
- *
- * NOTE ON DISCREPANCIES FOUND IN THE REPO:
- * 1. remix/abi.json spells the reveal function "reval" (typo). The .sol source
- *    spells it "reveal". This ABI uses the correct spelling from the source.
- *    If your deployed bytecode actually matches the typo'd version, the reveal
- *    call below will revert with a function-selector mismatch — verify against
- *    BaseScan before shipping.
- * 2. "emergencyReset" does NOT exist anywhere in the current contract. The
- *    contract is fully permissionless and self-resets state in _resolveGame()
- *    after every completed round. The stub below is included ONLY so the admin
- *    UI pattern requested is present; calling it will revert until you add a
- *    matching onlyOwner-style function to the contract.
- */
 const CONTRACT_ABI = [
   {
     type: 'function',
@@ -186,12 +175,20 @@ function sameAddress(a?: string, b?: string): boolean {
 // COMPONENT
 // ---------------------------------------------------------------------------
 
+type GameState = 'idle' | 'result';
+
 export default function Home() {
   const [isMounted, setIsMounted] = useState(false);
   const [selectedMove, setSelectedMove] = useState<MoveValue | null>(null);
   const [secret, setSecret] = useState('');
   const [revealMove, setRevealMove] = useState<MoveValue | null>(null);
   const [revealSecret, setRevealSecret] = useState('');
+
+  // --- Game Result Observer state --------------------------------------
+  const [gameState, setGameState] = useState<GameState>('idle');
+  const [lastResult, setLastResult] = useState<{ winner: Address } | null>(
+    null,
+  );
 
   const { address, isConnected } = useAccount();
   const chainId = useChainId();
@@ -248,6 +245,51 @@ export default function Home() {
     playerA !== ZERO_ADDRESS && playerB !== ZERO_ADDRESS && !amPlayerA && !amPlayerB;
 
   const isWrongNetwork = isConnected && chainId !== baseSepolia.id;
+
+  // The contract only ever tracks a single global room (one match at a
+  // time), so a GameOver event isn't necessarily about *this* wallet — two
+  // other players could finish a round while we're just spectating. We keep
+  // a ref mirroring `hasCommitted` so the event handler (which runs outside
+  // React's render cycle) can check "was I actually in this room" before
+  // popping the result view.
+  const wasParticipantRef = useRef(hasCommitted);
+  useEffect(() => {
+    wasParticipantRef.current = hasCommitted;
+  }, [hasCommitted]);
+
+  // ---------------------------------------------------------------------
+  // GAME RESULT OBSERVER — listens for GameOver in real time
+  // ---------------------------------------------------------------------
+  useWatchContractEvent({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    eventName: 'GameOver',
+    enabled: isMounted && isConnected && !isWrongNetwork,
+    onLogs: (logs) => {
+      const latest = logs[logs.length - 1];
+      const winner = latest?.args?.winner as Address | undefined;
+      if (!winner) return;
+      if (!wasParticipantRef.current) return; // not our round — ignore
+
+      setLastResult({ winner });
+      setGameState('result');
+      // The contract already reset playerA/B, commitA/B, moveA/B on-chain —
+      // pull fresh state immediately instead of waiting for the next poll.
+      refetch();
+    },
+  });
+
+  function handlePlayAgain() {
+    setSelectedMove(null);
+    setSecret('');
+    setRevealMove(null);
+    setRevealSecret('');
+    window.localStorage.removeItem(LS_MOVE_KEY);
+    window.localStorage.removeItem(LS_SECRET_KEY);
+    setLastResult(null);
+    setGameState('idle');
+    refetch();
+  }
 
   // ---------------------------------------------------------------------
   // WRITES
@@ -340,7 +382,59 @@ export default function Home() {
 
   return (
     <main className="flex min-h-screen w-full items-center justify-center bg-zinc-950 p-4">
-      <Card className="w-full max-w-md border-zinc-800 bg-zinc-900 text-zinc-100 shadow-2xl">
+      <Card className="relative w-full max-w-md overflow-hidden border-zinc-800 bg-zinc-900 text-zinc-100 shadow-2xl">
+        {/* ---------------------------------------------------------------- */}
+        {/* GAME RESULT OVERLAY — covers the card when a round just ended    */}
+        {/* ---------------------------------------------------------------- */}
+        {gameState === 'result' && lastResult && (
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-5 bg-zinc-950/95 p-8 text-center backdrop-blur-sm">
+            {lastResult.winner === ZERO_ADDRESS ? (
+              <>
+                <Swords className="h-10 w-10 text-zinc-400" />
+                <div className="space-y-1">
+                  <h3 className="text-2xl font-bold tracking-tight text-zinc-100">
+                    IT'S A TIE!
+                  </h3>
+                  <Badge className="bg-zinc-700 text-zinc-200 hover:bg-zinc-700">
+                    Same move — no winner
+                  </Badge>
+                </div>
+              </>
+            ) : sameAddress(lastResult.winner, address) ? (
+              <>
+                <PartyPopper className="h-10 w-10 text-emerald-400" />
+                <div className="space-y-2">
+                  <h3 className="text-2xl font-bold tracking-tight text-emerald-400">
+                    YOU WON!
+                  </h3>
+                  <Badge className="bg-emerald-500 text-zinc-950 hover:bg-emerald-500">
+                    Winner: {short(lastResult.winner)}
+                  </Badge>
+                </div>
+              </>
+            ) : (
+              <>
+                <Skull className="h-10 w-10 text-red-400" />
+                <div className="space-y-2">
+                  <h3 className="text-2xl font-bold tracking-tight text-red-400">
+                    YOU LOST!
+                  </h3>
+                  <Badge className="bg-red-600 text-zinc-50 hover:bg-red-600">
+                    Winner: {short(lastResult.winner)}
+                  </Badge>
+                </div>
+              </>
+            )}
+
+            <Button
+              className="w-full max-w-[220px] bg-zinc-100 text-zinc-900 hover:bg-zinc-300"
+              onClick={handlePlayAgain}
+            >
+              Play again
+            </Button>
+          </div>
+        )}
+
         <CardHeader className="space-y-1 border-b border-zinc-800 pb-4">
           <CardTitle className="flex items-center gap-2 text-xl font-semibold tracking-tight text-zinc-50">
             <Swords className="h-5 w-5 text-zinc-400" />
@@ -390,6 +484,18 @@ export default function Home() {
                   <AlertDescription>
                     Please switch your wallet to Base Sepolia to interact with
                     this contract.
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {(isCommitConfirming || isRevealConfirming) && (
+                <Alert className="border-zinc-700 bg-zinc-800/60 text-zinc-200">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <AlertTitle>Waiting for blockchain confirmation...</AlertTitle>
+                  <AlertDescription className="text-zinc-400">
+                    Your {isCommitConfirming ? 'commit' : 'reveal'} transaction
+                    was sent and is being mined on Base Sepolia. This usually
+                    takes a few seconds.
                   </AlertDescription>
                 </Alert>
               )}
